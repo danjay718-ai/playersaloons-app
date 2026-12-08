@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace App\Modules\Match\Jobs;
 
 use App\Modules\Match\Actions\EvaluateAiDisputeAutoResolveAction;
+use App\Modules\Match\Events\BroadcastDisputeAiStatusUpdated;
 use App\Modules\Match\Models\DisputeAiAnalysis;
 use App\Modules\Match\Models\MatchDispute;
 use App\Modules\Match\Models\MatchEvidence;
 use App\Modules\Match\Services\AiDisputeSettings;
 use App\Modules\Match\Services\GeminiDisputeAnalyzer;
+use App\Modules\Tournament\Events\BroadcastTournamentUpdated;
 use App\Shared\Enums\DisputeStatus;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -33,6 +35,7 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
     public function __construct(
         public readonly int $disputeId,
         public readonly bool $manualTrigger = false,
+        public readonly ?int $analysisId = null,
     ) {
         $this->afterCommit();
         $this->onQueue('default');
@@ -58,6 +61,35 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
                 return null;
             }
 
+            $evidenceCount = MatchEvidence::query()
+                ->where('dispute_id', $dispute->id)
+                ->count();
+
+            // Claim the pre-created pending row if one was dispatched synchronously (or if invoked directly in tests).
+            $pendingQuery = DisputeAiAnalysis::query()
+                ->where('match_dispute_id', $dispute->id)
+                ->where('status', DisputeAiAnalysis::STATUS_PENDING);
+
+            $claimed = $this->analysisId !== null
+                ? (clone $pendingQuery)->whereKey($this->analysisId)->lockForUpdate()->first()
+                : $pendingQuery->orderByDesc('analysis_version')->lockForUpdate()->first();
+
+            if ($claimed instanceof DisputeAiAnalysis) {
+                $claimed->forceFill([
+                    'status' => DisputeAiAnalysis::STATUS_PROCESSING,
+                    'evidence_count' => $evidenceCount,
+                    'provider' => $settings->provider(),
+                    'model' => $settings->model(),
+                ])->save();
+
+                return $claimed;
+            }
+
+            // If a specific analysisId was requested and is no longer pending (already processed), exit cleanly.
+            if ($this->analysisId !== null) {
+                return null;
+            }
+
             $existingCount = DisputeAiAnalysis::query()
                 ->where('match_dispute_id', $dispute->id)
                 ->count();
@@ -65,10 +97,6 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
             if ($existingCount >= $settings->maxRunsPerDispute()) {
                 return null;
             }
-
-            $evidenceCount = MatchEvidence::query()
-                ->where('dispute_id', $dispute->id)
-                ->count();
 
             $nextVersion = ((int) DisputeAiAnalysis::query()
                 ->where('match_dispute_id', $dispute->id)
@@ -81,7 +109,7 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
                 'evidence_count' => $evidenceCount,
                 'provider' => $settings->provider(),
                 'model' => $settings->model(),
-                'status' => DisputeAiAnalysis::STATUS_PENDING,
+                'status' => DisputeAiAnalysis::STATUS_PROCESSING,
             ]);
         });
 
@@ -89,10 +117,15 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
             return;
         }
 
-        $dispute = MatchDispute::query()->find($this->disputeId);
+        $dispute = MatchDispute::query()->with('match.tournament')->find($this->disputeId);
         if (! $dispute instanceof MatchDispute) {
             return;
         }
+
+        $matchUuid = (string) $dispute->match->uuid;
+        $tournamentUuid = (string) $dispute->match->tournament->uuid;
+
+        $this->broadcastStatus($matchUuid, $tournamentUuid, (int) $analysis->id, DisputeAiAnalysis::STATUS_PROCESSING, 'processing');
 
         try {
             $result = $analyzer->analyze($dispute);
@@ -106,6 +139,8 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
                 'summary' => $result['summary'],
                 'evidence_findings_json' => $result['evidence_findings'],
                 'red_flags_json' => $result['red_flags'],
+                'flagged_players_json' => $result['flagged_players'],
+                'player_feedback_json' => $result['player_feedback'],
                 'prompt_hash' => $result['prompt_hash'],
                 'raw_response_json' => $result['raw_response'],
                 'error_message' => null,
@@ -122,11 +157,55 @@ class AnalyzeDisputeWithAiJob implements ShouldQueue
                 'error_message' => mb_substr($exception->getMessage(), 0, 1000),
                 'auto_resolve_eligible' => false,
                 'auto_resolve_blocked_reason' => 'analysis_failed',
+                'escalated_to_admin' => true,
             ])->save();
+
+            $this->broadcastStatus($matchUuid, $tournamentUuid, (int) $analysis->id, DisputeAiAnalysis::STATUS_FAILED, 'failed');
 
             return;
         }
 
         $evaluator->execute($this->disputeId);
+
+        $freshAnalysis = $analysis->fresh();
+        $stage = match (true) {
+            $freshAnalysis?->auto_resolved_at !== null => 'auto_resolved',
+            $freshAnalysis?->hasPendingResubmission() => 'resubmission_requested',
+            (bool) $freshAnalysis?->escalated_to_admin => 'escalated',
+            $freshAnalysis?->auto_resolve_blocked_reason === 'awaiting_opponent_response_window' => 'waiting',
+            default => 'completed',
+        };
+
+        $this->broadcastStatus($matchUuid, $tournamentUuid, (int) $analysis->id, DisputeAiAnalysis::STATUS_COMPLETED, $stage);
+    }
+
+    private function broadcastStatus(string $matchUuid, string $tournamentUuid, int $analysisId, string $status, string $stage): void
+    {
+        try {
+            BroadcastDisputeAiStatusUpdated::dispatch(
+                $matchUuid,
+                $this->disputeId,
+                $analysisId,
+                $status,
+                $stage,
+            );
+        } catch (Throwable $exception) {
+            Log::warning('Failed to broadcast AI dispute status update.', [
+                'dispute_id' => $this->disputeId,
+                'analysis_id' => $analysisId,
+                'stage' => $stage,
+                'error' => $exception->getMessage(),
+            ]);
+        }
+
+        try {
+            BroadcastTournamentUpdated::dispatch($tournamentUuid, 'dispute_ai_'.$stage, $matchUuid);
+        } catch (Throwable $exception) {
+            Log::warning('Failed to broadcast tournament update after AI dispute status change.', [
+                'dispute_id' => $this->disputeId,
+                'stage' => $stage,
+                'error' => $exception->getMessage(),
+            ]);
+        }
     }
 }

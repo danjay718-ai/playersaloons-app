@@ -13,6 +13,7 @@ use App\Modules\Match\Actions\ConfirmMatchResultAction;
 use App\Modules\Match\Actions\CreatePlayStrategyMatchGameAction;
 use App\Modules\Match\Actions\OpenDisputeAction;
 use App\Modules\Match\Actions\OverrideMatchResultAction;
+use App\Modules\Match\Actions\ProcessDisputeResubmissionTimeoutAction;
 use App\Modules\Match\Actions\ResolveV2ResultTimeoutAction;
 use App\Modules\Match\Actions\SubmitEvidenceAction;
 use App\Modules\Match\Actions\SubmitMatchResultAction;
@@ -470,7 +471,16 @@ class MatchDetail extends Component
 
         try {
             $action->execute($dispute, (int) Auth::id(), $this->evidenceFile);
-            session()->flash('message', 'Evidence uploaded successfully! The tournament admins will review it.');
+            $latestAi = $dispute->latestAiAnalysis()->first();
+            $waitingOnOpponentResubmission = $latestAi instanceof DisputeAiAnalysis
+                && $latestAi->hasPendingResubmission()
+                && $latestAi->resubmission_deadline_at?->isFuture();
+
+            session()->flash('message', match (true) {
+                $waitingOnOpponentResubmission => __('Evidence uploaded! Waiting for your opponent to submit before automated review begins.'),
+                app(AiDisputeSettings::class)->isActive() => __('Evidence uploaded successfully! Your screenshot is now under automated review.'),
+                default => __('Evidence uploaded successfully! The tournament admins will review it.'),
+            });
             $this->reset('evidenceFile');
         } catch (InvalidArgumentException|InvalidStateTransitionException|LogicException $e) {
             session()->flash('error', $e->getMessage());
@@ -522,7 +532,16 @@ class MatchDetail extends Component
 
             $action->execute($dispute, (int) Auth::id(), $this->evidenceFile, $reason !== '' ? $reason : null);
             $this->reset(['disputeReason', 'evidenceFile']);
-            session()->flash('message', 'Your dispute response was submitted for admin review.');
+            $latestAi = $dispute->latestAiAnalysis()->first();
+            $waitingOnOpponentResubmission = $latestAi instanceof DisputeAiAnalysis
+                && $latestAi->hasPendingResubmission()
+                && $latestAi->resubmission_deadline_at?->isFuture();
+
+            session()->flash('message', match (true) {
+                $waitingOnOpponentResubmission => __('Your screenshot was submitted. Waiting for your opponent to submit before automated review begins.'),
+                app(AiDisputeSettings::class)->isActive() => __('Your dispute response was submitted and is now under automated review.'),
+                default => __('Your dispute response was submitted for admin review.'),
+            });
         } catch (InvalidArgumentException|InvalidStateTransitionException|LogicException $e) {
             $this->addError('evidenceFile', $e->getMessage());
         } catch (\Exception $e) {
@@ -683,6 +702,25 @@ class MatchDetail extends Component
             }
         }
 
+        // JIT self-heal for an expired 5-minute dispute resubmission window if a worker was delayed.
+        $preActiveDispute = $match->disputes->first(fn ($dispute) => $dispute->status !== DisputeStatus::RESOLVED);
+        $preLatestAi = $preActiveDispute?->latestAiAnalysis;
+        if (
+            $preActiveDispute !== null
+            && $preLatestAi instanceof DisputeAiAnalysis
+            && $preLatestAi->hasPendingResubmission()
+            && $preLatestAi->resubmission_deadline_at !== null
+            && $preLatestAi->resubmission_deadline_at->isPast()
+            && app(ProcessDisputeResubmissionTimeoutAction::class)->execute((int) $preActiveDispute->id, (int) $preLatestAi->id)
+        ) {
+            $match->refresh();
+            $match->load([
+                'disputes' => function ($q) {
+                    $q->with(['evidence.uploadedBy:id,username', 'latestAiAnalysis']);
+                },
+            ]);
+        }
+
         /** @var User|null $user */
         $user = Auth::user();
         $isParticipant = $user && (
@@ -728,10 +766,26 @@ class MatchDetail extends Component
         $opponentSubmissionOutcome = $opponentRegistrationId !== null
             ? $activeAttempt?->submissions?->firstWhere('registration_id', $opponentRegistrationId)?->outcome
             : null;
-        $hasSubmittedDisputeEvidence = $activeDispute !== null && $user !== null
-            && $activeDispute->evidence->contains('uploaded_by', $user->id);
+        $viewerSide = $viewerRegistration !== null
+            ? ((int) $match->player_a_registration_id === (int) $viewerRegistration->id
+                ? DisputeAiAnalysis::SIDE_PLAYER_A
+                : ((int) $match->player_b_registration_id === (int) $viewerRegistration->id
+                    ? DisputeAiAnalysis::SIDE_PLAYER_B
+                    : null))
+            : null;
+        $viewerEvidenceCount = ($activeDispute !== null && $viewerRegistration !== null)
+            ? $activeDispute->evidence->filter(fn ($ev) => $viewerRegistration->includesUser((int) $ev->uploaded_by))->count()
+            : 0;
+        $hasSubmittedDisputeEvidence = $viewerEvidenceCount > 0;
+        $canResubmitDisputeEvidence = $isParticipant
+            && $activeDispute !== null
+            && $viewerSide !== null
+            && $viewerEvidenceCount === 1
+            && ($activeDispute->latestAiAnalysis?->isResubmissionRequestedFor($viewerSide) ?? false)
+            && ! ($activeDispute->latestAiAnalysis?->resubmission_deadline_at?->isPast() ?? false);
         $isResultConflict = $match->status === MatchStatus::DISPUTED
             && in_array($match->resolution_reason, ['conflicting_submissions', 'unconfirmed_result_timeout'], true);
+        $disputeReviewStatus = $this->buildPlayerDisputeReviewStatus($activeDispute, $viewerSide, $viewerEvidenceCount);
 
         $latestSubmission = $match->resultSubmissions->first();
         $roundMatchIds = $match->round?->matches?->sortBy('id')->values()->pluck('id') ?? collect();
@@ -750,6 +804,8 @@ class MatchDetail extends Component
                 $match->status === MatchStatus::COMPLETED && $match->resolution_reason === 'confirmed_submissions' => 'Result submission is closed because both players submitted matching results.',
                 in_array($match->status, [MatchStatus::IN_PROGRESS, MatchStatus::WAITING_FOR_CONFIRMATION], true) && $isSubmitter => 'Your result has already been submitted. Waiting for your opponent to report their result.',
                 $activeAttempt?->result_deadline_at?->isPast() => 'Your response deadline has expired. Result submission is closed while the match is finalized.',
+                $match->status === MatchStatus::DISPUTED && ($disputeReviewStatus['tone'] ?? null) === 'pending' => __('Result submission is closed while your dispute evidence is under automated review.'),
+                $match->status === MatchStatus::DISPUTED && ($disputeReviewStatus['tone'] ?? null) === 'resubmit' => __('Your submitted screenshot failed verification. Please resubmit a valid screenshot below.'),
                 $match->status === MatchStatus::DISPUTED => 'Result submission is closed while an admin reviews the dispute.',
                 $match->status === MatchStatus::COMPLETED => 'Result submission is closed because this match has already been completed.',
                 default => null,
@@ -761,7 +817,6 @@ class MatchDetail extends Component
 
         $isProviderManaged = $match->isProviderManaged();
         $externalMatchGame = $isProviderManaged ? $match->activeExternalGame() : null;
-        $disputeReviewStatus = $this->buildPlayerDisputeReviewStatus($activeDispute);
         $hasSubmittedMatchReport = $isParticipant
             && $user !== null
             && in_array($match->status, [MatchStatus::COMPLETED, MatchStatus::FORFEITED], true)
@@ -784,6 +839,8 @@ class MatchDetail extends Component
             'activeDispute' => $activeDispute,
             'disputeReviewStatus' => $disputeReviewStatus,
             'hasSubmittedDisputeEvidence' => $hasSubmittedDisputeEvidence,
+            'canResubmitDisputeEvidence' => $canResubmitDisputeEvidence,
+            'viewerEvidenceCount' => $viewerEvidenceCount,
             'hasSubmittedMatchReport' => $hasSubmittedMatchReport,
             'isResultConflict' => $isResultConflict,
             'activeAttempt' => $activeAttempt,
@@ -798,32 +855,54 @@ class MatchDetail extends Component
     }
 
     /**
-     * Player-safe dispute review status without mentioning AI/automation or leaking
+     * Player-safe dispute review status using neutral terminology without exposing "AI",
      * internal confidence scores, suggested winners, or raw red-flag codes.
      *
-     * @return array{tone: 'pending'|'waiting'|'escalated', badge: string, title: string, body: string}|null
+     * @return array{
+     *     tone: 'pending'|'resubmit'|'waiting'|'escalated',
+     *     badge: string,
+     *     title: string,
+     *     body: string,
+     *     feedback?: string|null,
+     *     warning?: string|null,
+     *     can_resubmit?: bool,
+     *     deadline_ms?: int|null,
+     *     deadline_label?: string|null
+     * }|null
      */
-    private function buildPlayerDisputeReviewStatus(?MatchDispute $activeDispute): ?array
-    {
+    private function buildPlayerDisputeReviewStatus(
+        ?MatchDispute $activeDispute,
+        ?string $viewerSide = null,
+        int $viewerEvidenceCount = 0,
+    ): ?array {
         if (! $activeDispute instanceof MatchDispute) {
             return null;
         }
 
         $evidenceCount = $activeDispute->evidence->count();
+        $distinctUploadersCount = $activeDispute->evidence->pluck('uploaded_by')->unique()->count();
         $latestAi = $activeDispute->latestAiAnalysis;
         $latestEvidenceAt = $activeDispute->evidence->max('created_at');
 
+        $isHoldingForResubmissionWindow = $latestAi instanceof DisputeAiAnalysis
+            && $latestAi->hasPendingResubmission()
+            && $latestAi->resubmission_deadline_at !== null
+            && $latestAi->resubmission_deadline_at->isFuture();
+
         $isQueuedForReview = $evidenceCount > 0
+            && ! $isHoldingForResubmissionWindow
             && app(AiDisputeSettings::class)->isActive()
             && ($latestAi === null || (int) $latestAi->evidence_count < $evidenceCount)
             && $latestEvidenceAt !== null
             && Carbon::parse($latestEvidenceAt)->greaterThan(now()->subMinutes(2));
 
-        if ($isQueuedForReview || ($latestAi instanceof DisputeAiAnalysis && $latestAi->status === DisputeAiAnalysis::STATUS_PENDING)) {
+        if ($isQueuedForReview || ($latestAi instanceof DisputeAiAnalysis && $latestAi->isInProgress())) {
             return [
                 'tone' => 'pending',
-                'badge' => __('Reviewing'),
-                'title' => __('Reviewing submitted evidence…'),
+                'badge' => __('Under Automated Review'),
+                'title' => $viewerEvidenceCount >= 2
+                    ? __('Under Automated Review — Reviewing resubmitted evidence…')
+                    : __('Reviewing submitted evidence…'),
                 'body' => __('Your submitted proof is currently being reviewed. Please wait a moment — this page updates automatically.'),
             ];
         }
@@ -831,6 +910,75 @@ class MatchDetail extends Component
         if ($latestAi instanceof DisputeAiAnalysis) {
             if ($latestAi->status === DisputeAiAnalysis::STATUS_COMPLETED) {
                 $blockedReason = (string) ($latestAi->auto_resolve_blocked_reason ?? '');
+                $deadlineMs = $latestAi->resubmission_deadline_at?->isFuture()
+                    ? (int) $latestAi->resubmission_deadline_at->getTimestampMs()
+                    : null;
+
+                if ($viewerSide !== null && $viewerEvidenceCount === 1 && $latestAi->isResubmissionRequestedFor($viewerSide)) {
+                    return [
+                        'tone' => 'resubmit',
+                        'badge' => __('Resubmission Required'),
+                        'title' => __('Screenshot verification failed — please resubmit'),
+                        'body' => __('The screenshot you submitted did not pass verification. Please submit a clear, unedited full-screen final scoreboard screenshot from this match (Attempt 2 of 2).'),
+                        'feedback' => $latestAi->feedbackForSide($viewerSide)
+                            ?? __('Verification flagged an issue with your screenshot. Please upload a valid final match scoreboard screenshot.'),
+                        'warning' => __('Warning: If your resubmitted screenshot is still invalid, unrelated, or edited, this dispute will be escalated to Admin Review. If dishonest evidence or cheating is confirmed, account strikes, penalties, or balance charges may apply.'),
+                        'can_resubmit' => true,
+                        'deadline_ms' => $deadlineMs,
+                        'deadline_label' => __('Time remaining to resubmit'),
+                    ];
+                }
+
+                if ($latestAi->hasPendingResubmission()) {
+                    if ($viewerEvidenceCount >= 2) {
+                        return [
+                            'tone' => 'waiting',
+                            'badge' => __('Waiting for Opponent'),
+                            'title' => __('Resubmission received — waiting for opponent'),
+                            'body' => __('Your corrected screenshot has been received. Automated review will start as soon as your opponent submits or when the timer ends.'),
+                            'deadline_ms' => $deadlineMs,
+                            'deadline_label' => __('Automated review starts automatically in'),
+                        ];
+                    }
+
+                    return [
+                        'tone' => 'waiting',
+                        'badge' => __('Under Automated Review'),
+                        'title' => __('Verification in progress — awaiting updated proof'),
+                        'body' => __('Your screenshot has been received. Your opponent has been asked to submit clearer proof before verification is finalized.'),
+                        'deadline_ms' => $deadlineMs,
+                        'deadline_label' => __('Resubmission window ends in'),
+                    ];
+                }
+
+                if ($blockedReason === 'resubmission_timeout_admin_review') {
+                    return [
+                        'tone' => 'escalated',
+                        'badge' => __('Admin Review'),
+                        'title' => __('Escalated to Admin Review'),
+                        'body' => __('The resubmission window expired without updated proof. This dispute has been escalated to a tournament admin for manual review.'),
+                    ];
+                }
+
+                if ($blockedReason === 'resubmission_failed_admin_review') {
+                    $flaggedSides = is_array($latestAi->flagged_players_json) ? $latestAi->flagged_players_json : [];
+                    $viewerWasFlagged = $viewerSide !== null && ($flaggedSides === [] || in_array($viewerSide, $flaggedSides, true));
+                    $analysisFinding = $viewerWasFlagged
+                        ? ($latestAi->feedbackForSide($viewerSide)
+                            ?? __('Verification found that your resubmitted screenshot still did not meet the required final scoreboard proof for this match.'))
+                        : __('Your opponent\'s resubmitted screenshot still could not be verified, so all submitted proof has been sent to an admin.');
+
+                    return [
+                        'tone' => 'escalated',
+                        'badge' => __('Admin Review'),
+                        'title' => __('Escalated to Admin Review'),
+                        'body' => __('The resubmitted screenshot still could not be verified. This dispute has been escalated to a tournament admin for manual review.'),
+                        'feedback' => $analysisFinding,
+                        'warning' => $viewerWasFlagged
+                            ? __('Warning: If an administrator confirms that you are cheating or submitting false evidence, your account may be permanently banned and you may lose your balance, payouts, and financial records.')
+                            : null,
+                    ];
+                }
 
                 if ($blockedReason === 'awaiting_opponent_response_window') {
                     return [
@@ -852,7 +1000,7 @@ class MatchDetail extends Component
                         'tone' => 'escalated',
                         'badge' => __('Admin Review'),
                         'title' => __('No clear winner verified — escalated to Admin'),
-                        'body' => $evidenceCount >= 2
+                        'body' => $distinctUploadersCount >= 2
                             ? __('Both players submitted evidence, but no clear winner could be verified from the screenshots. A tournament admin will now review the proof and decide the final result.')
                             : __('No clear winner could be verified from the submitted evidence. A tournament admin will review the proof and decide the final result.'),
                     ];
@@ -862,7 +1010,7 @@ class MatchDetail extends Component
                     'tone' => 'escalated',
                     'badge' => __('Admin Review'),
                     'title' => __('Queued for Admin resolution'),
-                    'body' => $evidenceCount >= 2
+                    'body' => $distinctUploadersCount >= 2
                         ? __('Both players have submitted their evidence. A tournament admin will review the screenshots and finalize the match result.')
                         : __('Your evidence has been received. A tournament admin will review the dispute and finalize the match result.'),
                 ];
@@ -873,14 +1021,14 @@ class MatchDetail extends Component
                     'tone' => 'escalated',
                     'badge' => __('Admin Review'),
                     'title' => __('Queued for Admin review'),
-                    'body' => $evidenceCount >= 2
+                    'body' => $distinctUploadersCount >= 2
                         ? __('Both players have submitted their evidence. A tournament admin will review the screenshots and decide the final result.')
                         : __('Your evidence has been received. A tournament admin will review your proof and resolve this dispute.'),
                 ];
             }
         }
 
-        if ($evidenceCount >= 2) {
+        if ($distinctUploadersCount >= 2) {
             return [
                 'tone' => 'escalated',
                 'badge' => __('Admin Review'),

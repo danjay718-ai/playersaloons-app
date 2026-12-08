@@ -5,22 +5,29 @@ declare(strict_types=1);
 namespace App\Modules\Match\Actions;
 
 use App\Modules\Match\Events\BroadcastMatchResultSubmitted;
+use App\Modules\Match\Events\BroadcastMatchUpdated;
 use App\Modules\Match\Events\MatchCompleted;
 use App\Modules\Match\Events\MatchDisputed;
 use App\Modules\Match\Events\MatchRematchCreated;
 use App\Modules\Match\Events\MatchResultSubmitted;
+use App\Modules\Match\Jobs\EvaluateAiDisputeAutoResolveJob;
 use App\Modules\Match\Jobs\ResolveV2ResultTimeoutJob;
 use App\Modules\Match\Models\GameMatch;
 use App\Modules\Match\Models\MatchAttempt;
 use App\Modules\Match\Models\MatchDispute;
+use App\Modules\Match\Models\MatchEvidence;
 use App\Modules\Match\Models\MatchResultSubmission;
+use App\Modules\Match\Services\AiDisputeSettings;
+use App\Modules\Tournament\Events\BroadcastTournamentUpdated;
 use App\Modules\Tournament\Models\Tournament;
 use App\Modules\Tournament\Models\TournamentRegistration;
 use App\Shared\Enums\DisputeStatus;
 use App\Shared\Enums\MatchOutcome;
 use App\Shared\Enums\MatchStatus;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use LogicException;
@@ -201,6 +208,83 @@ final class SubmitV2MatchResultAction
             'uuid' => Str::uuid()->toString(), 'match_id' => $match->id,
             'opened_by' => $openedBy, 'status' => DisputeStatus::OPEN, 'reason' => $reason,
         ]);
+
+        // Automatically import any screenshots already attached to V2 result submissions as Attempt #1 dispute evidence.
+        $importedSides = [];
+        $submissionsWithProof = $attempt->submissions()
+            ->whereNotNull('proof_path')
+            ->where('proof_path', '!=', '')
+            ->orderBy('id')
+            ->get();
+
+        foreach ($submissionsWithProof as $submission) {
+            $sourcePath = (string) $submission->proof_path;
+            $sourceDisk = Storage::disk('public');
+            if (! $sourceDisk->exists($sourcePath)) {
+                continue;
+            }
+
+            $raw = $sourceDisk->get($sourcePath);
+            if (! is_string($raw) || $raw === '') {
+                continue;
+            }
+
+            $extension = strtolower((string) pathinfo($sourcePath, PATHINFO_EXTENSION));
+            if (! in_array($extension, ['jpg', 'jpeg', 'png', 'webp'], true)) {
+                $extension = 'jpg';
+            }
+
+            $targetPath = sprintf('disputes/%d/evidence/%s.%s', $dispute->id, Str::uuid()->toString(), $extension);
+            if (! Storage::disk('local')->put($targetPath, $raw)) {
+                continue;
+            }
+
+            $note = trim((string) ($submission->notes ?? ''));
+
+            MatchEvidence::query()->create([
+                'uuid' => Str::uuid()->toString(),
+                'dispute_id' => $dispute->id,
+                'uploaded_by' => (int) $submission->submitted_by,
+                'attempt_number' => 1,
+                'file_path' => $targetPath,
+                'reason' => $note !== '' ? $note : null,
+                'created_at' => Carbon::now(),
+            ]);
+
+            $importedSides[(int) $submission->registration_id] = true;
+        }
+
+        if ($importedSides !== []) {
+            $dispute->status = DisputeStatus::UNDER_REVIEW;
+            $dispute->save();
+
+            $disputeId = (int) $dispute->id;
+            $importedSidesCount = count($importedSides);
+            $matchUuid = (string) $match->uuid;
+            $tournamentUuid = (string) ($match->relationLoaded('tournament')
+                ? $match->tournament->uuid
+                : (Tournament::query()->whereKey($match->tournament_id)->value('uuid') ?? ''));
+
+            DB::afterCommit(static function () use ($disputeId, $importedSidesCount, $matchUuid, $tournamentUuid): void {
+                BroadcastMatchUpdated::dispatch($matchUuid, 'dispute_evidence_submitted');
+                if ($tournamentUuid !== '') {
+                    BroadcastTournamentUpdated::dispatch($tournamentUuid, 'dispute_evidence_submitted', $matchUuid);
+                }
+
+                $aiSettings = app(AiDisputeSettings::class);
+                if (! $aiSettings->isActive()) {
+                    return;
+                }
+
+                app(DispatchAiDisputeAnalysisAction::class)->execute($disputeId);
+
+                if ($importedSidesCount === 1) {
+                    EvaluateAiDisputeAutoResolveJob::dispatch($disputeId)
+                        ->delay(now()->addMinutes($aiSettings->evidenceWindowMinutes()));
+                }
+            });
+        }
+
         MatchDisputed::dispatch($match->id, $dispute->id, $openedBy);
     }
 

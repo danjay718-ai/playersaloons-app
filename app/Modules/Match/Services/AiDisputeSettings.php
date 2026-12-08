@@ -68,9 +68,16 @@ final class AiDisputeSettings
         return max(1, min(1440, $value));
     }
 
+    public function resubmissionWindowMinutes(): int
+    {
+        $value = (int) $this->settings->get('ai.disputes.resubmission_window_minutes', '5');
+
+        return max(1, min(60, $value));
+    }
+
     public function maxRunsPerDispute(): int
     {
-        $value = (int) $this->settings->get('ai.disputes.max_runs_per_dispute', '3');
+        $value = (int) $this->settings->get('ai.disputes.max_runs_per_dispute', '6');
 
         return max(1, min(10, $value));
     }
