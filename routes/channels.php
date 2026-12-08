@@ -33,6 +33,10 @@ Broadcast::channel('match.{uuid}', function ($user, string $uuid) {
     );
 });
 
+Broadcast::channel('admin.disputes', function ($user) {
+    return $user->hasAnyRole(['SUPER_ADMIN', 'ADMIN', 'MODERATOR', 'TOURNAMENT_ORGANIZER']);
+});
+
 Broadcast::channel('chat.{uuid}', function ($user, string $uuid) {
     /** @var ChatConversation|null $conversation */
     $conversation = ChatConversation::query()

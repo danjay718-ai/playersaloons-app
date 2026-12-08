@@ -82,6 +82,7 @@ window.matchRoomRealtime = function (wire, matchUuid) {
                 .listen('.match.readiness.updated', () => this.queueRefresh())
                 .listen('.match.result.submitted', () => this.queueRefresh())
                 .listen('.match.updated', () => this.queueRefresh())
+                .listen('.dispute.ai.updated', () => this.queueRefresh())
                 .listen('.match.rematch.created', (event) => {
                     if (!event.same_match && event.rematch_uuid) {
                         const url = `/matches/${event.rematch_uuid}`;
@@ -92,6 +93,32 @@ window.matchRoomRealtime = function (wire, matchUuid) {
                     this.queueRefresh();
                 })
                 .listen('.match.completed', () => this.queueRefresh());
+        },
+
+        destroy() {
+            clearTimeout(this.refreshTimer);
+            this.echo?.leave(this.channelName);
+        },
+    };
+};
+
+window.adminDisputeRealtime = function (wire) {
+    return {
+        echo: null,
+        channelName: 'admin.disputes',
+        refreshTimer: null,
+
+        queueRefresh() {
+            clearTimeout(this.refreshTimer);
+            this.refreshTimer = setTimeout(() => wire.$refresh(), 120);
+        },
+
+        init() {
+            this.echo = window.ensurePlayerSaloonsEcho?.();
+            if (!this.echo) return;
+
+            this.echo.private(this.channelName)
+                .listen('.dispute.ai.updated', () => this.queueRefresh());
         },
 
         destroy() {

@@ -29,6 +29,7 @@ use App\Modules\Tournament\Services\PrizeCalculationService;
 use App\Modules\Tournament\Services\V2CancellationPolicy;
 use App\Modules\Tournament\Services\V2PrizePolicy;
 use App\Modules\Wallet\Exceptions\InsufficientBalanceException;
+use App\Shared\Enums\DisputeStatus;
 use App\Shared\Enums\MatchStatus;
 use App\Shared\Enums\RegistrationStatus;
 use App\Shared\Enums\TournamentStatus;
@@ -502,9 +503,14 @@ class TournamentDetail extends Component
                     MatchStatus::WAITING_FOR_CONFIRMATION,
                     MatchStatus::DISPUTED,
                 ])
-                ->with('round:id,round_number')
+                ->with([
+                    'round:id,round_number',
+                    'disputes' => fn ($query) => $query
+                        ->where('status', '!=', DisputeStatus::RESOLVED->value)
+                        ->with(['latestAiAnalysis', 'evidence:id,dispute_id,uploaded_by,attempt_number']),
+                ])
                 ->latest('updated_at')
-                ->first(['id', 'uuid', 'round_id', 'status', 'active_attempt_number', 'updated_at']);
+                ->first(['id', 'uuid', 'round_id', 'player_a_registration_id', 'player_b_registration_id', 'status', 'active_attempt_number', 'updated_at']);
 
             if ($currentMatch !== null && (int) $tournament->workflow_version === 2) {
                 $currentMatchHasSubmittedResult = $currentMatch->attempts()

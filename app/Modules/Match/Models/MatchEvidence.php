@@ -12,6 +12,7 @@ use Illuminate\Support\Carbon;
  * @property string $uuid
  * @property int $dispute_id
  * @property int $uploaded_by
+ * @property int $attempt_number
  * @property string|null $file_path
  * @property string|null $reason
  * @property Carbon|null $created_at
@@ -30,12 +31,13 @@ class MatchEvidence extends Model
     /**
      * The attributes that are mass assignable.
      *
-     * @var array<int, string>
+     * @var list<string>
      */
     protected $fillable = [
         'uuid',
         'dispute_id',
         'uploaded_by',
+        'attempt_number',
         'file_path',
         'reason',
         'created_at',
@@ -49,6 +51,7 @@ class MatchEvidence extends Model
     protected function casts(): array
     {
         return [
+            'attempt_number' => 'integer',
             'created_at' => 'datetime',
         ];
     }

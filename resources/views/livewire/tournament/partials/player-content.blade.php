@@ -193,14 +193,38 @@
                     @if($currentMatch)
                         @php
                             $currentMatchStatus = $currentMatch->status->value ?? (string) $currentMatch->status;
-                            $currentMatchLabel = match($currentMatchStatus) {
-                                'waiting_for_confirmation' => $currentMatchHasSubmittedResult ? 'View Result Status' : 'Submit Result',
-                                'disputed' => 'Review Match Dispute',
+                            $currentActiveDispute = $currentMatch->relationLoaded('disputes')
+                                ? $currentMatch->disputes->first()
+                                : null;
+                            $currentDisputeAi = $currentActiveDispute?->latestAiAnalysis;
+                            $currentViewerSide = $userRegistration
+                                ? ((int) $currentMatch->player_a_registration_id === (int) $userRegistration->id
+                                    ? \App\Modules\Match\Models\DisputeAiAnalysis::SIDE_PLAYER_A
+                                    : ((int) $currentMatch->player_b_registration_id === (int) $userRegistration->id
+                                        ? \App\Modules\Match\Models\DisputeAiAnalysis::SIDE_PLAYER_B
+                                        : null))
+                                : null;
+                            $currentNeedsResubmit = $currentMatchStatus === 'disputed'
+                                && $currentDisputeAi?->isResubmissionRequestedFor($currentViewerSide);
+                            $currentUnderAutoReview = $currentMatchStatus === 'disputed'
+                                && ($currentDisputeAi?->isInProgress() || $currentDisputeAi?->hasPendingResubmission());
+                            $currentAdminReview = $currentMatchStatus === 'disputed'
+                                && (bool) ($currentDisputeAi?->escalated_to_admin ?? false);
+
+                            $currentMatchLabel = match(true) {
+                                $currentNeedsResubmit => __('Resubmit Dispute Proof'),
+                                $currentUnderAutoReview => __('View Automated Review'),
+                                $currentMatchStatus === 'waiting_for_confirmation' => $currentMatchHasSubmittedResult ? 'View Result Status' : 'Submit Result',
+                                $currentMatchStatus === 'disputed' => 'Review Match Dispute',
                                 default => 'Submit Result',
                             };
-                            $currentMatchStatusLabel = (int) $tournament->workflow_version === 2 && $currentMatchStatus === 'waiting_for_confirmation'
-                                ? ($currentMatchHasSubmittedResult ? 'Waiting for opponent result' : __('Waiting for your result'))
-                                : $currentMatch->status->label();
+                            $currentMatchStatusLabel = match(true) {
+                                $currentNeedsResubmit => __('Resubmission Required'),
+                                $currentUnderAutoReview => __('Under Automated Review'),
+                                $currentAdminReview => __('Admin Review'),
+                                (int) $tournament->workflow_version === 2 && $currentMatchStatus === 'waiting_for_confirmation' => $currentMatchHasSubmittedResult ? 'Waiting for opponent result' : __('Waiting for your result'),
+                                default => $currentMatch->status->label(),
+                            };
                         @endphp
                         @if((int) $tournament->workflow_version === 2)
                             <button type="button" wire:click="openMatch('{{ $currentMatch->uuid }}')" class="w-full flex items-center justify-center space-x-3 bg-[#c6ff3d] hover:bg-[#d5ff66] text-[#05080f] font-black py-5 px-8 rounded-2xl transition-all duration-300 shadow-[0_15px_30px_-10px_rgba(34,211,238,0.4)] text-xs uppercase tracking-[0.16em] transform hover:scale-[1.02] active:scale-[0.98]">

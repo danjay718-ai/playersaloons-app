@@ -88,7 +88,7 @@ class SystemSettingsSeeder extends Seeder
             ['key' => 'ai.disputes.min_confidence', 'value' => '0.95', 'created_at' => now(), 'updated_at' => now()],
             ['key' => 'ai.disputes.max_prize_cap', 'value' => '50.00', 'created_at' => now(), 'updated_at' => now()],
             ['key' => 'ai.disputes.evidence_window_minutes', 'value' => '10', 'created_at' => now(), 'updated_at' => now()],
-            ['key' => 'ai.disputes.max_runs_per_dispute', 'value' => '3', 'created_at' => now(), 'updated_at' => now()],
+            ['key' => 'ai.disputes.max_runs_per_dispute', 'value' => '6', 'created_at' => now(), 'updated_at' => now()],
         ];
 
         foreach ($settings as $setting) {

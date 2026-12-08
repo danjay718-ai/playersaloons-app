@@ -404,36 +404,85 @@
                 @elseif($isResultConflict && $activeDispute)
                     <div data-match-content="dispute" role="alert" class="rounded-xl border border-red-500/40 bg-red-950/25 p-5 text-red-100">
                         <div class="flex items-center gap-2 text-sm font-bold"><i data-lucide="shield-alert" class="h-5 w-5"></i>{{ $match->resolution_reason === 'unconfirmed_result_timeout' ? __('Result requires review') : __('Result conflict detected') }}</div>
-                        <p class="mt-2 text-xs leading-relaxed text-red-100/80">{{ $match->resolution_reason === 'unconfirmed_result_timeout' ? __('A loss or draw was reported without an opponent response before the deadline. Upload a screenshot for admin review. You may also provide a written reason.') : __('The results conflict. Upload a screenshot for admin review. You may also provide a written reason.') }}</p>
+                        <p class="mt-2 text-xs leading-relaxed text-red-100/80">{{ $match->resolution_reason === 'unconfirmed_result_timeout' ? __('A loss or draw was reported without an opponent response before the deadline. Upload a screenshot for review. You may also provide a written reason.') : __('The results conflict. Upload a screenshot for review. You may also provide a written reason.') }}</p>
                         @if($isParticipant && ! $hasSubmittedDisputeEvidence)
                             <button type="button" @click="$dispatch('open-dispute-statement')" class="mt-4 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-red-500">Submit dispute details</button>
-                        @elseif($isParticipant)
+                        @elseif($isParticipant && ! ($canResubmitDisputeEvidence ?? false))
                             <p class="mt-3 text-xs font-semibold text-emerald-300">{{ __('Your dispute response has been submitted.') }}</p>
                         @endif
                         @if(! empty($disputeReviewStatus))
                             @php
                                 $reviewToneClasses = match ($disputeReviewStatus['tone']) {
                                     'pending' => 'border-cyan-400/40 bg-cyan-950/35 text-cyan-100',
+                                    'resubmit' => 'border-rose-400/50 bg-rose-950/45 text-rose-100',
                                     'waiting' => 'border-indigo-400/40 bg-indigo-950/35 text-indigo-100',
                                     default => 'border-amber-400/45 bg-amber-950/35 text-amber-100',
                                 };
                                 $reviewBadgeClasses = match ($disputeReviewStatus['tone']) {
                                     'pending' => 'border-cyan-400/40 bg-cyan-500/20 text-cyan-200 animate-pulse',
+                                    'resubmit' => 'border-rose-400/50 bg-rose-500/20 text-rose-200 animate-pulse',
                                     'waiting' => 'border-indigo-400/40 bg-indigo-500/20 text-indigo-200',
                                     default => 'border-amber-400/45 bg-amber-500/20 text-amber-200',
                                 };
                             @endphp
-                            <div role="status" @if($disputeReviewStatus['tone'] === 'pending') wire:poll.3s.visible @endif class="mt-4 rounded-xl border p-3.5 {{ $reviewToneClasses }}">
+                            <div role="status" @if($disputeReviewStatus['tone'] === 'pending') wire:poll.3s.visible @endif class="mt-4 rounded-xl border p-4 space-y-3 {{ $reviewToneClasses }}">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <span class="inline-flex items-center gap-2 text-xs font-bold">
                                         @if($disputeReviewStatus['tone'] === 'pending')
                                             <span class="h-3.5 w-3.5 rounded-full border-2 border-cyan-300/30 border-t-cyan-300 animate-spin" aria-hidden="true"></span>
+                                        @elseif($disputeReviewStatus['tone'] === 'resubmit')
+                                            <i data-lucide="alert-triangle" class="h-4 w-4 text-rose-300" aria-hidden="true"></i>
                                         @endif
                                         {{ $disputeReviewStatus['title'] }}
                                     </span>
                                     <span class="rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider {{ $reviewBadgeClasses }}">{{ $disputeReviewStatus['badge'] }}</span>
                                 </div>
-                                <p class="mt-1.5 text-xs leading-relaxed opacity-90">{{ $disputeReviewStatus['body'] }}</p>
+                                <p class="text-xs leading-relaxed opacity-90">{{ $disputeReviewStatus['body'] }}</p>
+
+                                @if(! empty($disputeReviewStatus['deadline_ms']))
+                                    <div wire:key="resubmit-clock-{{ $isResultConflict ? 'conflict' : 'manager' }}-{{ $activeDispute->id }}-{{ $disputeReviewStatus['deadline_ms'] }}"
+                                         x-data="{ ...matchResultTimer(@js($disputeReviewStatus['deadline_ms']), @js(now()->getTimestampMs())), refreshed: false }"
+                                         x-effect="if (expired && !refreshed) { refreshed = true; setTimeout(() => $wire.$refresh(), 600); }"
+                                         class="flex items-center justify-between gap-3 rounded-lg border border-amber-400/35 bg-black/35 px-3 py-2 text-xs">
+                                        <span class="font-bold uppercase tracking-wider text-amber-200">{{ $disputeReviewStatus['deadline_label'] ?? __('Time remaining') }}</span>
+                                        <span data-testid="resubmission-deadline-timer" class="font-orbitron text-sm font-black text-amber-300" x-text="expired ? '0m 0s' : formatTime(timeLeft)"></span>
+                                    </div>
+                                @endif
+
+                                @if(! empty($disputeReviewStatus['feedback']))
+                                    <div class="rounded-lg border border-rose-400/40 bg-black/30 px-3 py-2.5 text-xs text-rose-100">
+                                        <span class="block text-[10px] font-black uppercase tracking-wider text-rose-300">{{ __('Issue Detected') }}</span>
+                                        <p class="mt-1 leading-relaxed">{{ $disputeReviewStatus['feedback'] }}</p>
+                                    </div>
+                                @endif
+
+                                @if(! empty($disputeReviewStatus['warning']))
+                                    <div class="rounded-lg border border-amber-400/45 bg-amber-950/50 px-3 py-2.5 text-xs text-amber-100">
+                                        <span class="block text-[10px] font-black uppercase tracking-wider text-amber-300">{{ __('Important Policy Warning') }}</span>
+                                        <p class="mt-1 leading-relaxed">{{ $disputeReviewStatus['warning'] }}</p>
+                                    </div>
+                                @endif
+
+                                @if($canResubmitDisputeEvidence ?? false)
+                                    <form wire:submit.prevent="submitDisputeStatement" class="space-y-3 border-t border-rose-400/25 pt-3">
+                                        <div>
+                                            <label for="resubmit-conflict-reason" class="mb-1 block text-[11px] font-bold text-rose-100">{{ __('Additional note') }} <span class="font-normal text-rose-200/70">({{ __('optional') }})</span></label>
+                                            <textarea id="resubmit-conflict-reason" wire:model="disputeReason" rows="2" maxlength="2000" placeholder="{{ __('Explain your resubmitted screenshot (min 10 characters if provided)…') }}" class="w-full rounded-lg border border-rose-500/35 bg-zinc-950 px-3 py-2 text-xs text-white focus:border-rose-400 focus:outline-none"></textarea>
+                                            @error('disputeReason') <p class="mt-1 text-xs text-red-300">{{ $message }}</p> @enderror
+                                        </div>
+                                        <div>
+                                            <label for="resubmit-conflict-proof" class="mb-1 block text-[11px] font-bold text-rose-100">{{ __('Upload corrected screenshot (Final Attempt 2 of 2)') }}</label>
+                                            <input id="resubmit-conflict-proof" wire:model="evidenceFile" type="file" required accept="image/png,image/jpeg,image/webp" class="block w-full rounded-lg border border-rose-500/35 bg-zinc-950 p-2 text-xs text-zinc-200 file:mr-3 file:rounded-md file:border-0 file:bg-rose-600 file:px-3 file:py-1.5 file:font-bold file:text-white">
+                                            <p class="mt-1 text-[10px] text-rose-200/70">{{ __('PNG, JPG, or WEBP; max 2 MB. Must clearly show the final match scoreboard.') }}</p>
+                                            <p wire:loading wire:target="evidenceFile" class="mt-1 text-xs font-semibold text-amber-300">{{ __('Uploading screenshot…') }}</p>
+                                            @error('evidenceFile') <p class="mt-1 text-xs text-red-300">{{ $message }}</p> @enderror
+                                        </div>
+                                        <button type="submit" wire:loading.attr="disabled" wire:target="submitDisputeStatement,evidenceFile" class="w-full rounded-lg bg-rose-600 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-white transition hover:bg-rose-500 disabled:cursor-wait disabled:opacity-60">
+                                            <span wire:loading.remove wire:target="submitDisputeStatement">{{ __('Resubmit Screenshot (Final Attempt 2 of 2)') }}</span>
+                                            <span wire:loading wire:target="submitDisputeStatement">{{ __('Resubmitting…') }}</span>
+                                        </button>
+                                    </form>
+                                @endif
                             </div>
                         @endif
                     </div>
@@ -666,11 +715,13 @@
                                 Submit Evidence File
                             </button>
                         </form>
-                        @elseif($isParticipant)
+                        @elseif($isParticipant && ! ($canResubmitDisputeEvidence ?? false))
                             <div class="rounded-xl border border-emerald-800/50 bg-emerald-950/20 p-4 text-center text-xs font-semibold text-emerald-300">
-                                {{ __('Your evidence has been submitted and is now locked for admin review.') }}
+                                {{ ($disputeReviewStatus['tone'] ?? null) === 'pending'
+                                    ? __('Your evidence has been submitted and is currently under automated review.')
+                                    : __('Your evidence has been submitted and is now locked for admin review.') }}
                             </div>
-                        @else
+                        @elseif(! $isParticipant)
                             <div class="rounded-xl border border-zinc-800 bg-zinc-950/50 p-4 text-center text-xs text-zinc-400">
                                 Evidence submissions are available only to the two match participants.
                             </div>
@@ -680,26 +731,81 @@
                             @php
                                 $reviewToneClasses = match ($disputeReviewStatus['tone']) {
                                     'pending' => 'border-cyan-400/40 bg-cyan-950/35 text-cyan-100',
+                                    'resubmit' => 'border-rose-400/50 bg-rose-950/45 text-rose-100',
                                     'waiting' => 'border-indigo-400/40 bg-indigo-950/35 text-indigo-100',
                                     default => 'border-amber-400/45 bg-amber-950/35 text-amber-100',
                                 };
                                 $reviewBadgeClasses = match ($disputeReviewStatus['tone']) {
                                     'pending' => 'border-cyan-400/40 bg-cyan-500/20 text-cyan-200 animate-pulse',
+                                    'resubmit' => 'border-rose-400/50 bg-rose-500/20 text-rose-200 animate-pulse',
                                     'waiting' => 'border-indigo-400/40 bg-indigo-500/20 text-indigo-200',
                                     default => 'border-amber-400/45 bg-amber-500/20 text-amber-200',
                                 };
                             @endphp
-                            <div role="status" @if($disputeReviewStatus['tone'] === 'pending') wire:poll.3s.visible @endif class="rounded-xl border p-4 {{ $reviewToneClasses }}">
+                            <div role="status" @if($disputeReviewStatus['tone'] === 'pending') wire:poll.3s.visible @endif class="rounded-xl border p-4 space-y-3 {{ $reviewToneClasses }}">
                                 <div class="flex flex-wrap items-center justify-between gap-2">
                                     <span class="inline-flex items-center gap-2 text-xs font-bold">
                                         @if($disputeReviewStatus['tone'] === 'pending')
                                             <span class="h-3.5 w-3.5 rounded-full border-2 border-cyan-300/30 border-t-cyan-300 animate-spin" aria-hidden="true"></span>
+                                        @elseif($disputeReviewStatus['tone'] === 'resubmit')
+                                            <i data-lucide="alert-triangle" class="h-4 w-4 text-rose-300" aria-hidden="true"></i>
                                         @endif
                                         {{ $disputeReviewStatus['title'] }}
                                     </span>
                                     <span class="rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider {{ $reviewBadgeClasses }}">{{ $disputeReviewStatus['badge'] }}</span>
                                 </div>
-                                <p class="mt-1.5 text-xs leading-relaxed opacity-90">{{ $disputeReviewStatus['body'] }}</p>
+                                <p class="text-xs leading-relaxed opacity-90">{{ $disputeReviewStatus['body'] }}</p>
+
+                                @if(! empty($disputeReviewStatus['deadline_ms']))
+                                    <div wire:key="resubmit-clock-{{ $isResultConflict ? 'conflict' : 'manager' }}-{{ $activeDispute->id }}-{{ $disputeReviewStatus['deadline_ms'] }}"
+                                         x-data="{ ...matchResultTimer(@js($disputeReviewStatus['deadline_ms']), @js(now()->getTimestampMs())), refreshed: false }"
+                                         x-effect="if (expired && !refreshed) { refreshed = true; setTimeout(() => $wire.$refresh(), 600); }"
+                                         class="flex items-center justify-between gap-3 rounded-lg border border-amber-400/35 bg-black/35 px-3 py-2 text-xs">
+                                        <span class="font-bold uppercase tracking-wider text-amber-200">{{ $disputeReviewStatus['deadline_label'] ?? __('Time remaining') }}</span>
+                                        <span data-testid="resubmission-deadline-timer" class="font-orbitron text-sm font-black text-amber-300" x-text="expired ? '0m 0s' : formatTime(timeLeft)"></span>
+                                    </div>
+                                @endif
+
+                                @if(! empty($disputeReviewStatus['feedback']))
+                                    <div class="rounded-lg border border-rose-400/40 bg-black/30 px-3 py-2.5 text-xs text-rose-100">
+                                        <span class="block text-[10px] font-black uppercase tracking-wider text-rose-300">{{ __('Issue Detected') }}</span>
+                                        <p class="mt-1 leading-relaxed">{{ $disputeReviewStatus['feedback'] }}</p>
+                                    </div>
+                                @endif
+
+                                @if(! empty($disputeReviewStatus['warning']))
+                                    <div class="rounded-lg border border-amber-400/45 bg-amber-950/50 px-3 py-2.5 text-xs text-amber-100">
+                                        <span class="block text-[10px] font-black uppercase tracking-wider text-amber-300">{{ __('Important Policy Warning') }}</span>
+                                        <p class="mt-1 leading-relaxed">{{ $disputeReviewStatus['warning'] }}</p>
+                                    </div>
+                                @endif
+
+                                @if($canResubmitDisputeEvidence ?? false)
+                                    <form wire:submit.prevent="submitEvidence" class="space-y-3 border-t border-rose-400/25 pt-3">
+                                        <div>
+                                            <label for="resubmitEvidenceFile" class="block text-xs font-semibold text-rose-100 uppercase tracking-wider mb-2">{{ __('Upload Corrected Screenshot (Final Attempt 2 of 2)') }}</label>
+                                            <div class="bg-zinc-950 border border-rose-500/35 rounded-lg p-4 text-center cursor-pointer relative hover:border-rose-400 transition-colors">
+                                                <input wire:model="evidenceFile" id="resubmitEvidenceFile" type="file" accept="image/png,image/jpeg,image/webp" class="absolute inset-0 w-full h-full opacity-0 cursor-pointer">
+                                                <div class="space-y-1.5 text-zinc-300">
+                                                    <i data-lucide="upload-cloud" class="w-7 h-7 mx-auto text-rose-400"></i>
+                                                    <p class="text-xs font-bold">
+                                                        {{ $evidenceFile ? $evidenceFile->getClientOriginalName() : __('Click or drag corrected screenshot to upload') }}
+                                                    </p>
+                                                    <p class="text-[10px] text-zinc-500">
+                                                        {{ __('Images only: PNG, JPG, WEBP — max 2MB.') }}
+                                                    </p>
+                                                </div>
+                                            </div>
+                                            @error('evidenceFile') <span class="text-xs text-red-300 mt-1 block">{{ $message }}</span> @enderror
+                                        </div>
+
+                                        <button type="submit" wire:loading.attr="disabled" wire:target="submitEvidence,evidenceFile"
+                                            class="w-full flex justify-center py-2.5 px-4 border border-transparent text-xs font-bold uppercase tracking-wider rounded-lg text-white bg-gradient-to-r from-rose-600 to-red-600 hover:from-rose-500 hover:to-red-500 transition-all duration-200 shadow-md shadow-rose-900/20 disabled:opacity-60">
+                                            <span wire:loading.remove wire:target="submitEvidence">{{ __('Resubmit Screenshot (Final Attempt 2 of 2)') }}</span>
+                                            <span wire:loading wire:target="submitEvidence">{{ __('Resubmitting…') }}</span>
+                                        </button>
+                                    </form>
+                                @endif
                             </div>
                         @endif
                     </div>
@@ -778,7 +884,7 @@
                                             @else
                                                 <span class="block text-xs font-semibold text-zinc-300">{{ __('Dispute response #:value1 (no screenshot attached)', ['value1' => ($ev->id)]) }}</span>
                                             @endif
-                                            <span class="block text-[9px] text-zinc-600">{{ __('Uploaded by: :value1', ['value1' => ($ev->uploadedBy?->username ?? 'Player')]) }}</span>
+                                            <span class="block text-[9px] text-zinc-600">{{ __('Uploaded by: :value1', ['value1' => ($ev->uploadedBy?->username ?? 'Player')]) }} · {{ (int) ($ev->attempt_number ?? 1) > 1 ? __('Attempt #:num (Resubmission)', ['num' => $ev->attempt_number]) : __('Attempt #1') }}</span>
                                         </div>
                                     </div>
                                     @if($ev->reason)

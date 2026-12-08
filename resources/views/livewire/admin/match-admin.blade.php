@@ -1,4 +1,5 @@
 <div x-data="{
+    ...adminDisputeRealtime($wire),
     activeTab: 'tournament',
     rulingNotice: '',
     disputeOpen: $wire.entangle('showDisputeModal'),
@@ -12,7 +13,7 @@
         this.$wire.$set('complianceBanReason', '', false);
         this.$wire.$set('balancePenalty', '0.00', false);
     }
-}" @dispute-ruling-saved.window="rulingNotice = $event.detail.message; setTimeout(() => rulingNotice = '', 6000)">
+}" @if($hasPendingAiReviews ?? false) wire:poll.5s.visible @endif @dispute-ruling-saved.window="rulingNotice = $event.detail.message; setTimeout(() => rulingNotice = '', 6000)">
     <div x-show="rulingNotice" x-cloak x-text="rulingNotice" role="status" aria-live="polite" class="fixed right-4 top-4 z-[100] max-w-sm rounded-xl border border-emerald-500/50 bg-slate-950 p-4 text-sm font-semibold text-emerald-300 shadow-xl"></div>
     <div class="mb-6 inline-flex max-w-full gap-1 rounded-xl border border-slate-800 bg-slate-900/70 p-1" role="tablist" aria-label="Match type">
         <button type="button" id="tournament-matches-tab" x-ref="tournamentTab"
@@ -191,17 +192,23 @@
                                 </span>
                                 @if($rowAi)
                                     @php
-                                        $rowAiClass = match ($rowAi->status) {
-                                            'completed' => $rowAi->auto_resolved_at
-                                                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
-                                                : 'bg-amber-500/10 text-amber-300 border-amber-500/25',
-                                            'pending' => 'bg-cyan-500/10 text-cyan-300 border-cyan-500/25',
+                                        $rowAiInProgress = $rowAi->isInProgress();
+                                        $rowAiClass = match (true) {
+                                            $rowAiInProgress => 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35 animate-pulse',
+                                            $rowAi->status === 'completed' && $rowAi->auto_resolved_at !== null => 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25',
+                                            $rowAi->auto_resolve_blocked_reason === 'awaiting_player_resubmission' => 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+                                            $rowAi->auto_resolve_blocked_reason === 'resubmission_failed_admin_review' => 'bg-red-500/15 text-red-300 border-red-500/35',
+                                            $rowAi->status === 'completed' => 'bg-amber-500/10 text-amber-300 border-amber-500/25',
                                             default => 'bg-red-500/10 text-red-300 border-red-500/25',
                                         };
                                     @endphp
                                     <span title="{{ $rowAi->escalationReasonSummary() ?? $rowAi->shortEscalationLabel() }}"
                                           class="mt-1 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-bold {{ $rowAiClass }}">
-                                        <i data-lucide="sparkles" class="h-2.5 w-2.5 shrink-0"></i>
+                                        @if($rowAiInProgress)
+                                            <span class="h-2.5 w-2.5 rounded-full border-2 border-cyan-300/35 border-t-cyan-300 animate-spin shrink-0" aria-hidden="true"></span>
+                                        @else
+                                            <i data-lucide="sparkles" class="h-2.5 w-2.5 shrink-0"></i>
+                                        @endif
                                         {{ $rowAi->shortEscalationLabel() }}
                                     </span>
                                 @endif
@@ -409,9 +416,13 @@
                         <div class="rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-4 space-y-2.5">
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="flex items-center gap-2">
-                                    <i data-lucide="sparkles" class="h-4 w-4 text-indigo-400"></i>
-                                    <span class="font-bold uppercase tracking-wider text-indigo-300">{{ __('Reviewed by AI') }}</span>
-                                    <span class="rounded border px-2 py-0.5 text-[9px] font-bold uppercase {{ $detailAi->auto_resolved_at ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300' : ($detailAi->status === 'failed' ? 'border-red-500/30 bg-red-500/15 text-red-300' : 'border-amber-500/30 bg-amber-500/15 text-amber-300') }}">
+                                    @if($detailAi->isInProgress())
+                                        <span class="h-3.5 w-3.5 rounded-full border-2 border-cyan-300/35 border-t-cyan-300 animate-spin shrink-0" aria-hidden="true"></span>
+                                    @else
+                                        <i data-lucide="sparkles" class="h-4 w-4 text-indigo-400"></i>
+                                    @endif
+                                    <span class="font-bold uppercase tracking-wider text-indigo-300">{{ $detailAi->isInProgress() ? __('AI Reviewing in Real Time…') : __('Reviewed by AI') }}</span>
+                                    <span class="rounded border px-2 py-0.5 text-[9px] font-bold uppercase {{ $detailAi->isInProgress() ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300 animate-pulse' : ($detailAi->auto_resolved_at ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300' : ($detailAi->status === 'failed' || $detailAi->auto_resolve_blocked_reason === 'resubmission_failed_admin_review' ? 'border-red-500/30 bg-red-500/15 text-red-300' : 'border-amber-500/30 bg-amber-500/15 text-amber-300')) }}">
                                         {{ $detailAi->shortEscalationLabel() }}
                                     </span>
                                 </div>
@@ -420,7 +431,7 @@
 
                             @if($detailAi->escalationReasonSummary())
                                 <div class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                                    <span class="font-bold uppercase tracking-wider text-amber-300">{{ __('Why Escalated') }}:</span>
+                                    <span class="font-bold uppercase tracking-wider text-amber-300">{{ $detailAi->auto_resolve_blocked_reason === 'awaiting_player_resubmission' ? __('AI Review Status') : __('Why Escalated') }}:</span>
                                     {{ $detailAi->escalationReasonSummary() }}
                                 </div>
                             @endif
@@ -433,12 +444,20 @@
                                     <span class="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 font-mono text-[10px] font-bold text-cyan-300">
                                         {{ number_format((float) $detailAi->confidence * 100, 1) }}% {{ __('Confidence') }}
                                     </span>
+                                    @foreach($detailAi->flaggedSideLabels($detailPlayerA, $detailPlayerB) as $flaggedLabel)
+                                        <span class="rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[10px] font-bold text-rose-300">
+                                            {{ __('Flagged') }}: {{ $flaggedLabel }}
+                                        </span>
+                                    @endforeach
                                 </div>
                                 @if($detailAi->summary)
                                     <p class="leading-relaxed text-slate-300">{{ $detailAi->summary }}</p>
                                 @endif
-                            @elseif($detailAi->status === 'pending')
-                                <p class="text-[11px] text-amber-200">{{ __('AI review is currently running in the background.') }}</p>
+                            @elseif($detailAi->isInProgress())
+                                <div role="status" class="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200">
+                                    <span class="h-3 w-3 rounded-full border-2 border-cyan-300/35 border-t-cyan-300 animate-spin shrink-0" aria-hidden="true"></span>
+                                    <span>{{ __('AI review is currently running in real time. Results will appear automatically once finished.') }}</span>
+                                </div>
                             @endif
                         </div>
                     @endif
@@ -499,7 +518,12 @@
                                                             @else
                                                                 <p class="rounded-md border border-slate-800 bg-slate-900 px-3 py-5 text-center text-[10px] text-slate-500">No screenshot attached</p>
                                                             @endif
-                                                            <p class="mt-2 text-[10px] font-semibold text-slate-300">{{ $ev->uploadedBy?->username ?? 'Player' }}</p>
+                                                            <div class="mt-2 flex items-center justify-between gap-2">
+                                                                <p class="text-[10px] font-semibold text-slate-300 truncate">{{ $ev->uploadedBy?->username ?? 'Player' }}</p>
+                                                                <span class="shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase {{ (int) ($ev->attempt_number ?? 1) > 1 ? 'border-amber-500/35 bg-amber-500/15 text-amber-300' : 'border-slate-700 bg-slate-900 text-slate-400' }}">
+                                                                    {{ (int) ($ev->attempt_number ?? 1) > 1 ? __('Attempt #:num (Resubmission)', ['num' => $ev->attempt_number]) : __('Attempt #1') }}
+                                                                </span>
+                                                            </div>
                                                             @if($ev->reason)
                                                                 <p class="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-400">{{ $ev->reason }}</p>
                                                             @endif
@@ -704,24 +728,36 @@
                         {{-- AI Dispute Assistant Panel (shown first so admin immediately sees AI triage + escalation reason) --}}
                         @php
                             $aiAnalysis = $resolveDispute->latestAiAnalysis;
+                            $aiInProgress = (bool) $aiAnalysis?->isInProgress();
                             $resolvePlayerA = $resolveDispute->match->playerARegistration?->user?->username;
                             $resolvePlayerB = $resolveDispute->match->playerBRegistration?->user?->username;
+                            $resolveFlaggedLabels = $aiAnalysis?->flaggedSideLabels($resolvePlayerA, $resolvePlayerB) ?? [];
                         @endphp
                         <div class="rounded-xl border border-indigo-500/25 bg-indigo-950/20 p-4 space-y-3 text-xs">
                             <div class="flex flex-wrap items-center justify-between gap-2">
                                 <div class="flex flex-wrap items-center gap-2">
-                                    <i data-lucide="sparkles" class="h-4 w-4 text-indigo-400"></i>
+                                    @if($aiInProgress)
+                                        <span class="h-3.5 w-3.5 rounded-full border-2 border-cyan-300/35 border-t-cyan-300 animate-spin shrink-0" aria-hidden="true"></span>
+                                    @else
+                                        <i data-lucide="sparkles" class="h-4 w-4 text-indigo-400"></i>
+                                    @endif
                                     <span class="font-bold uppercase tracking-wider text-indigo-300">{{ __('AI Dispute Assistant') }}</span>
                                     @if($aiAnalysis)
                                         @php
-                                            $aiStatusClass = match ($aiAnalysis->status) {
-                                                'completed' => $aiAnalysis->auto_resolved_at ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-                                                'pending' => 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30 animate-pulse',
+                                            $aiStatusClass = match (true) {
+                                                $aiInProgress => 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35 animate-pulse',
+                                                $aiAnalysis->status === 'completed' && $aiAnalysis->auto_resolved_at !== null => 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+                                                $aiAnalysis->auto_resolve_blocked_reason === 'awaiting_player_resubmission' => 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+                                                $aiAnalysis->auto_resolve_blocked_reason === 'resubmission_failed_admin_review' => 'bg-red-500/15 text-red-300 border-red-500/35',
+                                                $aiAnalysis->status === 'completed' => 'bg-amber-500/15 text-amber-300 border-amber-500/30',
                                                 default => 'bg-red-500/15 text-red-300 border-red-500/30',
                                             };
-                                            $aiStatusLabel = match ($aiAnalysis->status) {
-                                                'completed' => $aiAnalysis->auto_resolved_at ? __('AI Auto-Resolved') : __('Reviewed by AI · Escalated to Admin'),
-                                                'pending' => __('AI Reviewing…'),
+                                            $aiStatusLabel = match (true) {
+                                                $aiInProgress => __('AI Reviewing…'),
+                                                $aiAnalysis->status === 'completed' && $aiAnalysis->auto_resolved_at !== null => __('AI Auto-Resolved'),
+                                                $aiAnalysis->auto_resolve_blocked_reason === 'awaiting_player_resubmission' => __('AI Flagged · Awaiting Player Resubmission'),
+                                                $aiAnalysis->auto_resolve_blocked_reason === 'resubmission_failed_admin_review' => __('AI Flagged 2/2 · Escalated to Admin'),
+                                                $aiAnalysis->status === 'completed' => __('Reviewed by AI · Escalated to Admin'),
                                                 default => __('AI Review Failed · Escalated'),
                                             };
                                         @endphp
@@ -734,17 +770,35 @@
                                         wire:click="rerunAiAnalysis({{ $resolveDispute->id }})"
                                         wire:loading.attr="disabled"
                                         wire:target="rerunAiAnalysis({{ $resolveDispute->id }})"
-                                        class="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-200 transition hover:bg-indigo-500/25 disabled:opacity-50"
+                                        @disabled($aiInProgress)
+                                        class="rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-200 transition hover:bg-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-50"
                                     >
-                                        {{ __('Re-run AI Analysis') }}
+                                        {{ $aiInProgress ? __('AI Reviewing…') : __('Re-run AI Analysis') }}
                                     </button>
                                 @endif
                             </div>
 
-                            @if($aiAnalysis && $aiAnalysis->escalationReasonSummary())
+                            @if($aiAutoTriggerDisabled ?? false)
+                                <div class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                                    {{ __('Automatic AI dispute review is currently OFF in System Settings. Enable it in') }}
+                                    <a href="{{ route('admin.system-settings') }}" wire:navigate class="font-bold underline hover:text-white">{{ __('System Settings → AI Dispute Assistant') }}</a>
+                                    {{ __('so disputes trigger AI automatically.') }}
+                                </div>
+                            @endif
+
+                                @if($aiAnalysis && $aiAnalysis->escalationReasonSummary())
                                 <div class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-100">
-                                    <p class="font-bold uppercase tracking-wider text-amber-300">{{ __('Why Escalated to Admin') }}</p>
+                                    <p class="font-bold uppercase tracking-wider text-amber-300">{{ $aiAnalysis->auto_resolve_blocked_reason === 'awaiting_player_resubmission' ? __('Resubmission Requested') : __('Why Escalated to Admin') }}</p>
                                     <p class="mt-0.5 leading-relaxed">{{ $aiAnalysis->escalationReasonSummary() }}</p>
+                                    @if($aiAnalysis->hasPendingResubmission() && $aiAnalysis->resubmission_deadline_at?->isFuture())
+                                        <div wire:key="admin-resubmit-clock-{{ $resolveDispute->id }}-{{ $aiAnalysis->resubmission_deadline_at->getTimestampMs() }}"
+                                             x-data="{ ...matchResultTimer(@js($aiAnalysis->resubmission_deadline_at->getTimestampMs()), @js(now()->getTimestampMs())), refreshed: false }"
+                                             x-effect="if (expired && !refreshed) { refreshed = true; setTimeout(() => $wire.$refresh(), 800); }"
+                                             class="mt-2 inline-flex items-center gap-2 rounded border border-amber-400/40 bg-slate-950/60 px-2.5 py-1 text-[10px] font-bold text-amber-200">
+                                            <span>{{ __('Resubmission timer') }}:</span>
+                                            <span class="font-mono text-amber-300" x-text="expired ? '0m 0s' : formatTime(timeLeft)"></span>
+                                        </div>
+                                    @endif
                                     @if($aiAnalysis->auto_resolve_blocked_reason)
                                         <p class="mt-1 font-mono text-[10px] text-amber-300/75">{{ __('Guardrail code') }}: {{ $aiAnalysis->auto_resolve_blocked_reason }}</p>
                                     @endif
@@ -761,6 +815,15 @@
                                     </span>
                                     <span class="text-[10px] text-slate-400">{{ $aiAnalysis->provider }} · {{ $aiAnalysis->model }} · v{{ $aiAnalysis->analysis_version }}</span>
                                 </div>
+
+                                @if($resolveFlaggedLabels !== [])
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <span class="text-[10px] font-bold uppercase tracking-wider text-rose-300">{{ __('Flagged Player(s)') }}:</span>
+                                        @foreach($resolveFlaggedLabels as $flaggedLabel)
+                                            <span class="rounded border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-200">{{ $flaggedLabel }}</span>
+                                        @endforeach
+                                    </div>
+                                @endif
 
                                 @if($aiAnalysis->summary)
                                     <p class="leading-relaxed text-slate-300">{{ $aiAnalysis->summary }}</p>
@@ -783,10 +846,22 @@
                                         {{ implode(', ', $aiAnalysis->red_flags_json) }}
                                     </div>
                                 @endif
+
+                                @if(! empty($aiAnalysis->player_feedback_json))
+                                    <div class="rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300 space-y-1">
+                                        <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400">{{ __('Feedback Shown to Flagged Player(s)') }}</span>
+                                        @foreach($aiAnalysis->player_feedback_json as $sideKey => $feedbackText)
+                                            <p><strong class="text-slate-200">{{ $sideKey === 'player_a' ? ($resolvePlayerA ?? 'Player A') : ($resolvePlayerB ?? 'Player B') }}:</strong> {{ $feedbackText }}</p>
+                                        @endforeach
+                                    </div>
+                                @endif
                             @elseif($aiAnalysis && $aiAnalysis->status === 'failed')
                                 <p class="text-[11px] text-red-300">{{ __('Proceed with manual evidence review below.') }}</p>
-                            @elseif($aiAnalysis && $aiAnalysis->status === 'pending')
-                                <p class="text-[11px] text-amber-200">{{ __('AI analysis is running in the background. You may still resolve manually at any time.') }}</p>
+                            @elseif($aiInProgress)
+                                <div role="status" class="flex items-center gap-2 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2.5 text-[11px] text-cyan-200">
+                                    <span class="h-3.5 w-3.5 rounded-full border-2 border-cyan-300/35 border-t-cyan-300 animate-spin shrink-0" aria-hidden="true"></span>
+                                    <span>{{ __('AI analysis is running in real time. This modal updates automatically once complete — you may still resolve manually at any time.') }}</span>
+                                </div>
                             @else
                                 <p class="text-[11px] text-slate-400">{{ __('No AI analysis has been run for this dispute yet.') }}</p>
                             @endif
@@ -802,6 +877,12 @@
                                 <div class="grid grid-cols-2 gap-2">
                                     @foreach($resolveDispute->evidence as $ev)
                                         <div class="min-w-0">
+                                            <div class="mb-1.5 flex items-center justify-between gap-2">
+                                                <span class="text-[10px] font-semibold text-slate-300 truncate">{{ $ev->uploadedBy?->username ?? 'Player' }}</span>
+                                                <span class="shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase {{ (int) ($ev->attempt_number ?? 1) > 1 ? 'border-amber-500/35 bg-amber-500/15 text-amber-300' : 'border-slate-700 bg-slate-900 text-slate-400' }}">
+                                                    {{ (int) ($ev->attempt_number ?? 1) > 1 ? __('Attempt #:num (Resubmission)', ['num' => $ev->attempt_number]) : __('Attempt #1') }}
+                                                </span>
+                                            </div>
                                         @if($ev->file_path)
                                         <a href="{{ route('match.evidence.show', $ev->uuid) }}" target="_blank"
                                            class="group relative block rounded-xl overflow-hidden border border-slate-800 bg-slate-950 hover:border-indigo-500/60 transition-all">

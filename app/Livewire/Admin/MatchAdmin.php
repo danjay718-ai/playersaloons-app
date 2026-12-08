@@ -8,10 +8,10 @@ use App\Modules\CMS\Models\Game;
 use App\Modules\Identity\Actions\ApplyComplianceBlockAction;
 use App\Modules\Identity\Actions\IssueDisputeStrikeAction;
 use App\Modules\Identity\Models\User;
+use App\Modules\Match\Actions\DispatchAiDisputeAnalysisAction;
 use App\Modules\Match\Actions\OverrideMatchResultAction;
 use App\Modules\Match\Actions\ResolveDisputeAction;
 use App\Modules\Match\Actions\ResolveHeadToHeadDisputeAction;
-use App\Modules\Match\Jobs\AnalyzeDisputeWithAiJob;
 use App\Modules\Match\Models\DisputeAiAnalysis;
 use App\Modules\Match\Models\GameMatch;
 use App\Modules\Match\Models\HeadToHeadMatch;
@@ -297,7 +297,7 @@ class MatchAdmin extends AdminComponent
         }
     }
 
-    public function rerunAiAnalysis(int $disputeId, AiDisputeSettings $aiSettings): void
+    public function rerunAiAnalysis(int $disputeId, AiDisputeSettings $aiSettings, DispatchAiDisputeAnalysisAction $dispatcher): void
     {
         abort_unless($this->actor()->hasAnyRole(['ADMIN', 'SUPER_ADMIN']), 403);
 
@@ -307,9 +307,15 @@ class MatchAdmin extends AdminComponent
             return;
         }
 
-        $dispute = MatchDispute::query()->findOrFail($disputeId);
+        $dispute = MatchDispute::query()->with('latestAiAnalysis')->findOrFail($disputeId);
         if ($dispute->status === DisputeStatus::RESOLVED) {
             session()->flash('error', __('Cannot analyze an already resolved dispute.'));
+
+            return;
+        }
+
+        if ($dispute->latestAiAnalysis?->isInProgress()) {
+            session()->flash('success', __('AI dispute analysis is already running.'));
 
             return;
         }
@@ -321,8 +327,14 @@ class MatchAdmin extends AdminComponent
             return;
         }
 
-        AnalyzeDisputeWithAiJob::dispatch($dispute->id, true);
-        session()->flash('success', __('AI dispute analysis queued.'));
+        $analysis = $dispatcher->execute($dispute->id, true);
+        if ($analysis === null) {
+            session()->flash('error', __('Unable to queue AI dispute analysis right now.'));
+
+            return;
+        }
+
+        session()->flash('success', __('AI dispute analysis started. Status updates automatically in real time.'));
     }
 
     private function resetComplianceBanForm(): void
@@ -468,10 +480,41 @@ class MatchAdmin extends AdminComponent
             ->take(10)
             ->get();
 
+        $hasPendingAiReviews = $matches->getCollection()->contains(function (GameMatch $match): bool {
+            if (! $match->relationLoaded('disputes')) {
+                return false;
+            }
+
+            return $match->disputes->contains(
+                fn (MatchDispute $dispute): bool => (bool) $dispute->latestAiAnalysis?->isInProgress()
+            );
+        });
+
+        if (! $hasPendingAiReviews && $this->showDetailModal) {
+            $selectedMatch = $this->selectedMatch();
+            if ($selectedMatch !== null) {
+                $hasPendingAiReviews = $selectedMatch->disputes->contains(
+                    fn (MatchDispute $dispute): bool => (bool) $dispute->latestAiAnalysis?->isInProgress()
+                );
+            }
+        }
+
+        if (! $hasPendingAiReviews && $this->showDisputeModal) {
+            $selectedDispute = $this->selectedDispute();
+            if ($selectedDispute !== null) {
+                $hasPendingAiReviews = (bool) $selectedDispute->latestAiAnalysis?->isInProgress();
+            }
+        }
+
+        $aiSettings = app(AiDisputeSettings::class);
+        $aiAutoTriggerDisabled = $aiSettings->isConfigured() && ! $aiSettings->enabled();
+
         return view('livewire.admin.match-admin', [
             'matches' => $matches,
             'games' => $games,
             'h2hDisputes' => $h2hDisputes,
+            'hasPendingAiReviews' => $hasPendingAiReviews,
+            'aiAutoTriggerDisabled' => $aiAutoTriggerDisabled,
         ])->layout('components.layouts.admin', [
             'admin_title' => 'Match & Dispute Control',
         ]);

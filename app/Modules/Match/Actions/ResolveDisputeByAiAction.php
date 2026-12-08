@@ -74,6 +74,9 @@ final class ResolveDisputeByAiAction
         $analysis->forceFill([
             'auto_resolve_eligible' => true,
             'auto_resolve_blocked_reason' => null,
+            'resubmission_requested_for_json' => [],
+            'resubmission_deadline_at' => null,
+            'escalated_to_admin' => false,
             'auto_resolved_at' => $now,
         ])->save();
 
